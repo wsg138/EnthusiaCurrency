@@ -28,6 +28,7 @@ public class CurrencyService {
 
     private static final long ITEM_BALANCE_CACHE_TTL_NANOS = 2_000_000_000L;
     private static final String REASON_OVERFLOW = "overflow";
+    private static final String REASON_PENDING_PAYOUT = "pending-payout";
     private static final String REASON_INVALID = "invalid";
     private static final String REASON_INSUFFICIENT = "insufficient";
     private static final String REASON_INVENTORY_FULL = "inventory-full";
@@ -103,13 +104,10 @@ public class CurrencyService {
             return new DepositResult(false, 0L, getBankBalance(player.getUniqueId()));
         }
 
-        CurrencyUtils.removeAllFromPlayer(
-                currencyManager,
-                player,
-                Math.toIntExact(breakdown.items()),
-                Math.toIntExact(breakdown.blocks())
-        );
-        long newBalance = balanceStorage.deposit(player.getUniqueId(), totalValue);
+        long newBalance = depositItems(player, totalValue, breakdown.items(), breakdown.blocks());
+        if (newBalance < 0L) {
+            return new DepositResult(false, 0L, getBankBalance(player.getUniqueId()));
+        }
         invalidateItemBalance(player.getUniqueId());
         refreshTrackedItems(player, "deposit-all");
         fireDepositEvent(player.getUniqueId(), totalValue, newBalance);
@@ -159,19 +157,27 @@ public class CurrencyService {
             blocksToRemove = requiredBlocks;
         }
 
-        CurrencyUtils.removeAllFromPlayer(
-                currencyManager,
-                player,
-                Math.toIntExact(itemsToRemove),
-                Math.toIntExact(blocksToRemove)
-        );
-        long newBalance = balanceStorage.deposit(player.getUniqueId(), amount);
+        long newBalance = depositItems(player, amount, itemsToRemove, blocksToRemove);
+        if (newBalance < 0L) {
+            return new DepositResult(false, 0L, getBankBalance(player.getUniqueId()));
+        }
         invalidateItemBalance(player.getUniqueId());
         refreshTrackedItems(player, "deposit");
         fireDepositEvent(player.getUniqueId(), amount, newBalance);
         recordAnalytics(CurrencyAnalyticsAction.DEPOSIT, true, player, null, amount, newBalance, null);
         markLeaderboardDirty();
         return new DepositResult(true, amount, newBalance);
+    }
+
+    private long depositItems(Player player, long amount, long items, long blocks) {
+        return balanceStorage.withBalanceBatch(() -> {
+            UUID playerId = player.getUniqueId();
+            if (balanceStorage.isPayoutPending(playerId) || balanceStorage.wouldOverflow(playerId, amount)) {
+                return -1L;
+            }
+            CurrencyUtils.removeAllFromPlayer(currencyManager, player, Math.toIntExact(items), Math.toIntExact(blocks));
+            return balanceStorage.deposit(playerId, amount);
+        });
     }
 
     public WithdrawResult withdrawToInventory(Player player, long amount) {
@@ -226,7 +232,20 @@ public class CurrencyService {
             return failPay(sender, target, amount, getBankBalance(sender.getUniqueId()), REASON_OVERFLOW);
         }
 
-        PayDebitResult debit = debitSenderForPay(sender, target, amount);
+        PayDebitResult debit = balanceStorage.withBalanceBatch(() -> {
+            if (balanceStorage.isPayoutPending(sender.getUniqueId()) || balanceStorage.isPayoutPending(target.getUniqueId())
+                    || balanceStorage.wouldOverflow(target.getUniqueId(), amount)) {
+                return null;
+            }
+            PayDebitResult result = debitSenderForPay(sender, target, amount);
+            if (result.success()) {
+                balanceStorage.deposit(target.getUniqueId(), amount);
+            }
+            return result;
+        });
+        if (debit == null) {
+            return failPay(sender, target, amount, getBankBalance(sender.getUniqueId()), REASON_PENDING_PAYOUT);
+        }
         if (!debit.success()) {
             return new PayResult(false, 0L, debit.senderBalance(), REASON_INSUFFICIENT);
         }
@@ -282,7 +301,6 @@ public class CurrencyService {
     }
 
     private void completePay(Player sender, OfflinePlayer target, long amount, long senderBalance) {
-        balanceStorage.deposit(target.getUniqueId(), amount);
         if (!target.isOnline() && plugin.getOfflinePaymentNotificationStorage() != null) {
             plugin.getOfflinePaymentNotificationStorage().record(
                     target.getUniqueId(),
@@ -305,10 +323,12 @@ public class CurrencyService {
         if (amount <= 0) {
             return getBankBalance(playerId);
         }
-        if (balanceStorage.wouldOverflow(playerId, amount)) {
-            throw new IllegalArgumentException("Deposit would overflow balance for " + playerId);
-        }
-        long newBalance = balanceStorage.deposit(playerId, amount);
+        long newBalance = balanceStorage.withBalanceBatch(() -> {
+            if (balanceStorage.wouldOverflow(playerId, amount)) {
+                throw new IllegalArgumentException("Deposit would overflow balance for " + playerId);
+            }
+            return balanceStorage.deposit(playerId, amount);
+        });
         fireDepositEvent(playerId, amount, newBalance);
         recordAnalytics(CurrencyAnalyticsAction.DEPOSIT, true, playerId, null, null, null, amount, newBalance, null);
         markLeaderboardDirty();
@@ -316,6 +336,17 @@ public class CurrencyService {
     }
 
     public VaultWithdrawResult withdrawTotal(OfflinePlayer player, long amount) {
+        var result = balanceStorage.withBalanceBatch(() -> balanceStorage.isPayoutPending(player.getUniqueId())
+                ? new VaultWithdrawResult(false, 0L, getBankBalance(player), REASON_PENDING_PAYOUT)
+                : withdrawTotalAvailable(player, amount));
+        if (result.success()) {
+            fireWithdrawEvent(player.getUniqueId(), amount, getBankBalance(player));
+            recordAnalytics(CurrencyAnalyticsAction.WITHDRAW, true, player, null, amount, result.newBalance(), null);
+        }
+        return result;
+    }
+
+    private VaultWithdrawResult withdrawTotalAvailable(OfflinePlayer player, long amount) {
         plugin.getPlayerProfileStorage().recordKnownPlayer(player);
         if (amount <= 0) {
             recordAnalytics(CurrencyAnalyticsAction.WITHDRAW_FAILED, false, player, null, Math.max(0L, amount), getBankBalance(player), REASON_INVALID);
@@ -355,9 +386,6 @@ public class CurrencyService {
                 refreshTrackedItems(onlinePlayer, "vault-withdraw");
             }
 
-            long newBalance = getBankBalance(player);
-            fireWithdrawEvent(player.getUniqueId(), amount, newBalance);
-            recordAnalytics(CurrencyAnalyticsAction.WITHDRAW, true, player, null, amount, getBalanceView(player).total(), null);
             return new VaultWithdrawResult(true, amount, getBalanceView(player).total(), null);
         }
 
@@ -367,8 +395,6 @@ public class CurrencyService {
         }
 
         long newBalance = getBankBalance(player);
-        fireWithdrawEvent(player.getUniqueId(), amount, newBalance);
-        recordAnalytics(CurrencyAnalyticsAction.WITHDRAW, true, player, null, amount, newBalance, null);
         return new VaultWithdrawResult(true, amount, newBalance, null);
     }
 
