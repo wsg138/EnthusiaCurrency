@@ -18,6 +18,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.logging.Level;
 
 @SuppressWarnings("PMD.DoNotUseThreads")
 public class BalanceStorage {
@@ -31,6 +33,7 @@ public class BalanceStorage {
     private final EnthusiaCurrencyPlugin plugin;
     private final Map<UUID, CachedBalance> balances = new ConcurrentHashMap<>();
     private final Set<UUID> dirtyKeys = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> payoutReservations = ConcurrentHashMap.newKeySet();
     private final Object flushLock = new Object();
     private final List<CompletableFuture<Void>> pendingFlushFutures = new ArrayList<>();
     private final ExecutorService writerExecutor;
@@ -117,7 +120,10 @@ public class BalanceStorage {
         return new BalanceSnapshot(current.amount(), current.version());
     }
 
-    public long ensureAccount(UUID uuid) {
+    public synchronized long ensureAccount(UUID uuid) {
+        if (isPayoutPending(uuid)) {
+            return getBalance(uuid);
+        }
         CachedBalance existing = balances.putIfAbsent(uuid, new CachedBalance(startingBalance, 1L));
         if (existing == null) {
             markDirty(uuid);
@@ -134,7 +140,8 @@ public class BalanceStorage {
         return Long.MAX_VALUE - current < amount;
     }
 
-    public long setBalance(UUID uuid, long amount) {
+    public synchronized long setBalance(UUID uuid, long amount) {
+        requireAvailable(uuid);
         CachedBalance updated = balances.compute(uuid, (ignored, current) -> {
             long clampedAmount = Math.max(0L, amount);
             return new CachedBalance(clampedAmount, nextVersion(current));
@@ -143,7 +150,7 @@ public class BalanceStorage {
         return updated.amount();
     }
 
-    public boolean replaceIfCurrent(
+    public synchronized boolean replaceIfCurrent(
             UUID uuid,
             long expectedAmount,
             long expectedRevision,
@@ -151,6 +158,9 @@ public class BalanceStorage {
             boolean forceRevisionBump
     ) {
         validateCasValues(expectedAmount, expectedRevision, replacementAmount);
+        if (isPayoutPending(uuid)) {
+            return false;
+        }
         CasOutcome outcome = new CasOutcome();
         balances.compute(
                 uuid,
@@ -217,7 +227,8 @@ public class BalanceStorage {
         return forceRevisionBump || balance.amount() != replacementAmount;
     }
 
-    public long deposit(UUID uuid, long amount) {
+    public synchronized long deposit(UUID uuid, long amount) {
+        requireAvailable(uuid);
         if (amount <= 0) {
             return getBalance(uuid);
         }
@@ -231,8 +242,8 @@ public class BalanceStorage {
         return updated.amount();
     }
 
-    public boolean withdraw(UUID uuid, long amount) {
-        if (amount <= 0) {
+    public synchronized boolean withdraw(UUID uuid, long amount) {
+        if (amount <= 0 || isPayoutPending(uuid)) {
             return false;
         }
 
@@ -252,6 +263,72 @@ public class BalanceStorage {
         return success[0];
     }
 
+    public synchronized <T> T withBalanceBatch(Supplier<T> operation) {
+        return operation.get();
+    }
+
+    public boolean isPayoutPending(UUID uuid) {
+        return payoutReservations.contains(uuid);
+    }
+
+    private void requireAvailable(UUID uuid) {
+        if (isPayoutPending(uuid)) {
+            throw new IllegalArgumentException("Account has an unresolved payout");
+        }
+    }
+
+    /** Credits one durable bank payout for the supplied ID on the owning balance writer. */
+    public CompletableFuture<SqliteBalanceRepository.PayoutReceipt> creditPayout(UUID payoutId, UUID recipient, long amount) {
+        if (payoutId == null || recipient == null || amount <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid payout request"));
+        }
+        var result = new CompletableFuture<SqliteBalanceRepository.PayoutReceipt>();
+        synchronized (flushLock) {
+            if (closed || !(repository instanceof SqliteBalanceRepository sqlite)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Balance writer is unavailable"));
+            }
+            writerExecutor.execute(() -> writePayout(sqlite, payoutId, recipient, amount, result));
+        }
+        return result.copy();
+    }
+
+    private void writePayout(SqliteBalanceRepository sqlite, UUID payoutId, UUID recipient, long amount,
+                             CompletableFuture<SqliteBalanceRepository.PayoutReceipt> result) {
+        if (!withBalanceBatch(() -> payoutReservations.add(recipient))) {
+            result.completeExceptionally(new IllegalStateException("Previous payout needs reconciliation"));
+            return;
+        }
+        boolean uncertain = false;
+        try {
+            flushDirtyBalances();
+            long initial = getBalance(recipient);
+            uncertain = true;
+            SqliteBalanceRepository.PayoutReceipt receipt;
+            try {
+                receipt = sqlite.creditOnce(payoutId, recipient, amount, initial);
+            } catch (IllegalArgumentException | ArithmeticException invalid) {
+                uncertain = false;
+                throw invalid;
+            }
+            var current = sqlite.readCurrentBalance(recipient, initial);
+            if (current.revision() < receipt.balanceAfter().revision()) {
+                throw new IllegalStateException("Stored balance is older than its payout receipt");
+            }
+            synchronized (this) {
+                balances.put(recipient, new CachedBalance(current.amount(), current.revision()));
+                payoutReservations.remove(recipient);
+            }
+            result.complete(receipt);
+        } catch (Exception failure) {
+            if (uncertain) {
+                plugin.getLogger().log(Level.SEVERE, "Payout outcome requires restart to reconcile for " + recipient, failure);
+            } else {
+                payoutReservations.remove(recipient);
+            }
+            result.completeExceptionally(failure);
+        }
+    }
+
     public Map<UUID, Long> getAllBalancesSnapshot() {
         Map<UUID, Long> snapshot = new ConcurrentHashMap<>();
         for (Map.Entry<UUID, CachedBalance> entry : balances.entrySet()) {
@@ -267,6 +344,9 @@ public class BalanceStorage {
 
         CompletableFuture<Void> future = new CompletableFuture<>();
         synchronized (flushLock) {
+            if (closed) {
+                return CompletableFuture.completedFuture(null);
+            }
             pendingFlushFutures.add(future);
             if (!flushQueued) {
                 flushQueued = true;
@@ -291,9 +371,10 @@ public class BalanceStorage {
         }
 
         flushBlocking();
-        closed = true;
-
-        writerExecutor.shutdown();
+        synchronized (flushLock) {
+            closed = true;
+            writerExecutor.shutdown();
+        }
         try {
             if (!writerExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 plugin.getLogger().warning("Balance writer did not stop cleanly within 10 seconds.");
@@ -384,7 +465,7 @@ public class BalanceStorage {
         return toSave;
     }
 
-    private void clearCleanDirtyKeys(Map<UUID, CachedBalance> snapshot) {
+    private synchronized void clearCleanDirtyKeys(Map<UUID, CachedBalance> snapshot) {
         for (Map.Entry<UUID, CachedBalance> entry : snapshot.entrySet()) {
             CachedBalance current = balances.get(entry.getKey());
             if (current != null && current.version() == entry.getValue().version()) {
@@ -417,7 +498,7 @@ public class BalanceStorage {
         }
     }
 
-    private Map<UUID, CachedBalance> snapshotDirtyBalances() {
+    private synchronized Map<UUID, CachedBalance> snapshotDirtyBalances() {
         Map<UUID, CachedBalance> snapshot = new ConcurrentHashMap<>();
         for (UUID uuid : dirtyKeys) {
             CachedBalance cachedBalance = balances.get(uuid);
