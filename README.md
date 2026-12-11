@@ -14,6 +14,14 @@ The standalone source is mirrored into `EnthusiaStaff` and must satisfy that agg
 
 Vault is a required runtime dependency. If Vault is unavailable during startup, EnthusiaCurrency disables itself and returns from `onEnable` immediately instead of registering commands, listeners, placeholders, or scheduled runtime work after disablement.
 
+## Balance persistence and recovery
+
+Deposits, withdrawals, and payments request an immediate flush on the existing background SQLite writer. Successful commands still return without waiting for disk. The writer batches concurrent requests, writes both bank entries of a payment in the same SQLite transaction, and retries outstanding changes on a later flush if a write fails.
+
+The writer also creates a consistent SQLite snapshot on the first successful flush and at most once every five minutes after further changes. It keeps five completed snapshots in the plugin data directory under `backups/`. Snapshot errors are logged separately from balance write errors.
+
+To restore, stop the server and move the existing `balances.db` and any associated `balances.db-wal` and `balances.db-shm` files together to a separate location. Check the selected snapshot with SQLite's `PRAGMA integrity_check`, copy it into the plugin data directory as `balances.db`, and restart the server. A restore rolls bank balances back to the snapshot. Player inventory and Ender Chest data have their own persistence and must be reconciled separately.
+
 ## EnthusiaStaff moderation API
 
 EnthusiaCurrency publishes `CurrencyModerationApi` version `1` through Bukkit's `ServicesManager`. The API has no player-facing command and does not grant moderation authority: EnthusiaStaff performs permission, case, and audit authorization before invoking it.
