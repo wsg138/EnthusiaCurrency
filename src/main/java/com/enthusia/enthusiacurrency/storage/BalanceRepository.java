@@ -20,6 +20,7 @@ public interface BalanceRepository extends AutoCloseable {
     Map<UUID, StoredBalance> loadAllBalances() throws Exception;
 
     void saveBalances(Map<UUID, StoredBalance> balances) throws Exception;
+    void backup() throws Exception;
 
     @Override
     void close() throws Exception;

@@ -8,8 +8,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.util.Map;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -18,9 +16,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.logging.Level;
 
 @SuppressWarnings("PMD.DoNotUseThreads")
 public class BalanceStorage {
+    private static final long BACKUP_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(5L);
 
     public record BalanceSnapshot(long amount, long revision) {
     }
@@ -32,7 +33,7 @@ public class BalanceStorage {
     private final Map<UUID, CachedBalance> balances = new ConcurrentHashMap<>();
     private final Set<UUID> dirtyKeys = ConcurrentHashMap.newKeySet();
     private final Object flushLock = new Object();
-    private final List<CompletableFuture<Void>> pendingFlushFutures = new ArrayList<>();
+    private final Object snapshotLock = new Object();
     private final ExecutorService writerExecutor;
 
     private BalanceRepository repository;
@@ -43,6 +44,11 @@ public class BalanceStorage {
     private volatile boolean warnedAboutDecimals;
     private volatile boolean closed;
     private volatile boolean flushQueued;
+    private CompletableFuture<Void> pendingFlush;
+
+    // Owned by the balance-writer thread.
+    private long lastBackupAttempt = System.nanoTime() - BACKUP_INTERVAL_NANOS;
+    private boolean backupNeeded = true;
 
     public BalanceStorage(EnthusiaCurrencyPlugin plugin) {
         this.plugin = plugin;
@@ -261,19 +267,38 @@ public class BalanceStorage {
     }
 
     public CompletableFuture<Void> flushAsync() {
-        if (closed) {
-            return CompletableFuture.completedFuture(null);
-        }
-
-        CompletableFuture<Void> future = new CompletableFuture<>();
         synchronized (flushLock) {
-            pendingFlushFutures.add(future);
-            if (!flushQueued) {
-                flushQueued = true;
-                writerExecutor.execute(this::runFlushLoop);
+            if (closed) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Balance writer is closed"));
+            }
+            return queueFlush().copy();
+        }
+    }
+
+    public void requestWriteThrough() {
+        synchronized (flushLock) {
+            if (!closed) {
+                queueFlush();
             }
         }
-        return future;
+    }
+
+    private CompletableFuture<Void> queueFlush() {
+        if (pendingFlush == null) {
+            pendingFlush = new CompletableFuture<>();
+        }
+        if (!flushQueued) {
+            flushQueued = true;
+            writerExecutor.execute(this::runFlush);
+        }
+        return pendingFlush;
+    }
+
+    /** Keeps snapshots from including just one side of a payment. */
+    public <T> T withBalanceBatch(Supplier<T> mutation) {
+        synchronized (snapshotLock) {
+            return mutation.get();
+        }
     }
 
     public void save() {
@@ -291,7 +316,9 @@ public class BalanceStorage {
         }
 
         flushBlocking();
-        closed = true;
+        synchronized (flushLock) {
+            closed = true;
+        }
 
         writerExecutor.shutdown();
         try {
@@ -319,7 +346,7 @@ public class BalanceStorage {
         }
         flushTaskId = Bukkit.getScheduler().runTaskTimerAsynchronously(
                 plugin,
-                this::flushAsync,
+                this::requestWriteThrough,
                 flushIntervalTicks,
                 flushIntervalTicks
         ).getTaskId();
@@ -339,33 +366,61 @@ public class BalanceStorage {
         dirtyKeys.add(uuid);
         plugin.getDebugMetrics().balanceDirtyMark();
         if (dirtyKeys.size() >= flushThreshold) {
-            flushAsync();
+            requestWriteThrough();
         }
     }
 
-    private void runFlushLoop() {
+    private void runFlush() {
+        CompletableFuture<Void> active;
+        synchronized (flushLock) {
+            active = pendingFlush;
+            pendingFlush = null;
+        }
+
         Throwable failure = null;
-        long startedAt = System.currentTimeMillis();
+        long startedAt = System.nanoTime();
         try {
             flushDirtyBalances();
         } catch (Exception ex) {
             failure = ex;
-            plugin.getLogger().severe("Failed to flush balances: " + ex.getMessage());
-            ex.printStackTrace();
+            plugin.getLogger().log(Level.SEVERE, "Failed to flush balances; dirty balances will be retried.", ex);
         } finally {
-            plugin.getDebugMetrics().balanceFlushDuration(System.currentTimeMillis() - startedAt);
-            completePendingFlushes(failure);
+            plugin.getDebugMetrics().balanceFlushDuration(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
         }
+
+        if (failure != null) {
+            finishFlush(failure);
+            completeFuture(active, failure);
+            return;
+        }
+
+        completeFuture(active, null);
+        if (!closed) {
+            backupIfDue();
+        }
+        finishFlush(null);
     }
 
     private void flushDirtyBalances() throws Exception {
-        while (true) {
-            Map<UUID, CachedBalance> snapshot = snapshotDirtyBalances();
-            if (snapshot.isEmpty()) {
-                return;
-            }
+        Map<UUID, CachedBalance> snapshot = snapshotDirtyBalances();
+        if (!snapshot.isEmpty()) {
             repository.saveBalances(balanceValues(snapshot));
             clearCleanDirtyKeys(snapshot);
+            backupNeeded = true;
+        }
+    }
+
+    private void backupIfDue() {
+        long now = System.nanoTime();
+        if (!backupNeeded || now - lastBackupAttempt < BACKUP_INTERVAL_NANOS) {
+            return;
+        }
+        lastBackupAttempt = now;
+        try {
+            repository.backup();
+            backupNeeded = false;
+        } catch (Exception ex) {
+            plugin.getLogger().log(Level.WARNING, "Failed to create a SQLite balance backup.", ex);
         }
     }
 
@@ -386,26 +441,28 @@ public class BalanceStorage {
 
     private void clearCleanDirtyKeys(Map<UUID, CachedBalance> snapshot) {
         for (Map.Entry<UUID, CachedBalance> entry : snapshot.entrySet()) {
-            CachedBalance current = balances.get(entry.getKey());
-            if (current != null && current.version() == entry.getValue().version()) {
-                dirtyKeys.remove(entry.getKey());
-            }
+            balances.computeIfPresent(entry.getKey(), (uuid, current) -> {
+                if (current.version() == entry.getValue().version()) {
+                    dirtyKeys.remove(uuid);
+                }
+                return current;
+            });
         }
     }
 
-    private void completePendingFlushes(Throwable failure) {
-        List<CompletableFuture<Void>> toComplete;
+    private void finishFlush(Throwable failure) {
+        CompletableFuture<Void> failed;
         synchronized (flushLock) {
-            flushQueued = false;
-            toComplete = new ArrayList<>(pendingFlushFutures);
-            pendingFlushFutures.clear();
-            if (!dirtyKeys.isEmpty() && !closed && !flushQueued) {
-                flushQueued = true;
-                writerExecutor.execute(this::runFlushLoop);
+            if (failure == null && pendingFlush != null && !closed) {
+                writerExecutor.execute(this::runFlush);
+                return;
             }
+            failed = pendingFlush;
+            pendingFlush = null;
+            flushQueued = false;
         }
-        for (CompletableFuture<Void> future : toComplete) {
-            completeFuture(future, failure);
+        if (failed != null) {
+            completeFuture(failed, failure != null ? failure : new IllegalStateException("Balance writer is closed"));
         }
     }
 
@@ -418,14 +475,16 @@ public class BalanceStorage {
     }
 
     private Map<UUID, CachedBalance> snapshotDirtyBalances() {
-        Map<UUID, CachedBalance> snapshot = new ConcurrentHashMap<>();
-        for (UUID uuid : dirtyKeys) {
-            CachedBalance cachedBalance = balances.get(uuid);
-            if (cachedBalance != null) {
-                snapshot.put(uuid, cachedBalance);
+        synchronized (snapshotLock) {
+            Map<UUID, CachedBalance> snapshot = new ConcurrentHashMap<>();
+            for (UUID uuid : dirtyKeys) {
+                CachedBalance cachedBalance = balances.get(uuid);
+                if (cachedBalance != null) {
+                    snapshot.put(uuid, cachedBalance);
+                }
             }
+            return snapshot;
         }
-        return snapshot;
     }
 
     private void flushBlocking() {
@@ -434,15 +493,7 @@ public class BalanceStorage {
         }
 
         try {
-            CompletableFuture<Void> future = new CompletableFuture<>();
-            synchronized (flushLock) {
-                pendingFlushFutures.add(future);
-                if (!flushQueued) {
-                    flushQueued = true;
-                    writerExecutor.execute(this::runFlushLoop);
-                }
-            }
-            future.get(15, TimeUnit.SECONDS);
+            flushAsync().get(15, TimeUnit.SECONDS);
         } catch (Exception ex) {
             plugin.getLogger().severe("Failed to flush balances during shutdown: " + ex.getMessage());
             ex.printStackTrace();

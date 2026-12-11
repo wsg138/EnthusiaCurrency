@@ -110,6 +110,7 @@ public class CurrencyService {
                 Math.toIntExact(breakdown.blocks())
         );
         long newBalance = balanceStorage.deposit(player.getUniqueId(), totalValue);
+        balanceStorage.requestWriteThrough();
         invalidateItemBalance(player.getUniqueId());
         refreshTrackedItems(player, "deposit-all");
         fireDepositEvent(player.getUniqueId(), totalValue, newBalance);
@@ -166,6 +167,7 @@ public class CurrencyService {
                 Math.toIntExact(blocksToRemove)
         );
         long newBalance = balanceStorage.deposit(player.getUniqueId(), amount);
+        balanceStorage.requestWriteThrough();
         invalidateItemBalance(player.getUniqueId());
         refreshTrackedItems(player, "deposit");
         fireDepositEvent(player.getUniqueId(), amount, newBalance);
@@ -200,6 +202,7 @@ public class CurrencyService {
         }
 
         inventoryWithdrawal.deliver(player, stacks);
+        balanceStorage.requestWriteThrough();
 
         invalidateItemBalance(player.getUniqueId());
         refreshTrackedItems(player, "withdraw");
@@ -226,10 +229,17 @@ public class CurrencyService {
             return failPay(sender, target, amount, getBankBalance(sender.getUniqueId()), REASON_OVERFLOW);
         }
 
-        PayDebitResult debit = debitSenderForPay(sender, target, amount);
+        PayDebitResult debit = balanceStorage.withBalanceBatch(() -> {
+            PayDebitResult result = debitSenderForPay(sender, target, amount);
+            if (result.success()) {
+                balanceStorage.deposit(target.getUniqueId(), amount);
+            }
+            return result;
+        });
         if (!debit.success()) {
             return new PayResult(false, 0L, debit.senderBalance(), REASON_INSUFFICIENT);
         }
+        balanceStorage.requestWriteThrough();
         completePay(sender, target, amount, debit.senderBalance());
         return new PayResult(true, amount, debit.senderBalance(), null);
     }
@@ -276,13 +286,13 @@ public class CurrencyService {
     private void refundFailedPay(Player sender, long totalRefund) {
         if (totalRefund > 0) {
             balanceStorage.deposit(sender.getUniqueId(), totalRefund);
+            balanceStorage.requestWriteThrough();
         }
         invalidateItemBalance(sender.getUniqueId());
         refreshTrackedItems(sender, "pay-failed-refund");
     }
 
     private void completePay(Player sender, OfflinePlayer target, long amount, long senderBalance) {
-        balanceStorage.deposit(target.getUniqueId(), amount);
         if (!target.isOnline() && plugin.getOfflinePaymentNotificationStorage() != null) {
             plugin.getOfflinePaymentNotificationStorage().record(
                     target.getUniqueId(),
@@ -309,6 +319,7 @@ public class CurrencyService {
             throw new IllegalArgumentException("Deposit would overflow balance for " + playerId);
         }
         long newBalance = balanceStorage.deposit(playerId, amount);
+        balanceStorage.requestWriteThrough();
         fireDepositEvent(playerId, amount, newBalance);
         recordAnalytics(CurrencyAnalyticsAction.DEPOSIT, true, playerId, null, null, null, amount, newBalance, null);
         markLeaderboardDirty();
@@ -342,6 +353,7 @@ public class CurrencyService {
                 if (removed < remaining) {
                     if (bankTaken > 0) {
                         balanceStorage.deposit(player.getUniqueId(), bankTaken);
+                        balanceStorage.requestWriteThrough();
                     }
                     invalidateItemBalance(player.getUniqueId());
                     refreshTrackedItems(onlinePlayer, "vault-withdraw-failed-refund");
@@ -355,6 +367,7 @@ public class CurrencyService {
                 refreshTrackedItems(onlinePlayer, "vault-withdraw");
             }
 
+            balanceStorage.requestWriteThrough();
             long newBalance = getBankBalance(player);
             fireWithdrawEvent(player.getUniqueId(), amount, newBalance);
             recordAnalytics(CurrencyAnalyticsAction.WITHDRAW, true, player, null, amount, getBalanceView(player).total(), null);
@@ -366,6 +379,7 @@ public class CurrencyService {
             return new VaultWithdrawResult(false, 0L, getBankBalance(player), REASON_INSUFFICIENT);
         }
 
+        balanceStorage.requestWriteThrough();
         long newBalance = getBankBalance(player);
         fireWithdrawEvent(player.getUniqueId(), amount, newBalance);
         recordAnalytics(CurrencyAnalyticsAction.WITHDRAW, true, player, null, amount, newBalance, null);
